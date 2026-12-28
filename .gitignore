@@ -1,0 +1,9 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+server/*.env
+server/.access_token
+server/*.pid
+server/*.log
+server/*.out
+server/.icd_demo_lifecycle.lock

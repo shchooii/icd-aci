@@ -28,6 +28,26 @@ if [ -f "$ENV_FILE" ]; then
   set +a
 fi
 
+# An optional local override keeps verifier settings out of the existing model hooks.
+if [ -f ./verifier.env ] && [ "$ENV_FILE" = ./demo.env ]; then
+  set -a
+  . ./verifier.env
+  set +a
+fi
+case "$(printf '%s' "${ICD_DEMO_PIPELINE:-ERG}" | tr -d '_-' | tr '[:lower:]' '[:upper:]')" in
+  ERGV)
+    PY="${ICD_DEMO_VERIFIER_PYTHON:-$PY}"
+    case "${1:-}" in
+      start|run|restart)
+        if [ ! -d "${ICD_DEMO_VERIFIER_BASE:-}" ] || [ ! -r "${ICD_DEMO_VERIFIER_ADAPTER:-}/adapter_config.json" ] || ! command -v "$PY" >/dev/null; then
+          echo "ERGV를 시작할 수 없습니다. 검증기 모델, 어댑터, Python 경로를 확인하세요." >&2
+          exit 1
+        fi
+        ;;
+    esac
+    ;;
+esac
+
 is_running() {
   [ -s "$ICD_DEMO_PIDFILE" ] && kill -0 "$(cat "$ICD_DEMO_PIDFILE")" 2>/dev/null
 }
@@ -100,6 +120,8 @@ else:
         print("생성 모델: 응답 없음 (꺼져 있거나 아직 올라오는 중)")
     if "generate" in (data.get("stages") or []) and len(data.get("stages") or []) > 1:
         print("재정렬 모델: %s" % ("응답함" if data.get("rerank_ready") else "응답 없음 (꺼져 있거나 아직 올라오는 중)"))
+    if data.get("verifier_enabled"):
+        print("검증 모델: %s" % ("준비됨" if data.get("verifier_ready") else "준비 안 됨"))
     if data.get("idle_exit_min"):
         print("자동 종료: 판독문 요청이 없으면 약 %d분 뒤" % (int(data.get("idle_exit_in_s", 0)) // 60))
 PYEOF
@@ -123,14 +145,14 @@ start() (
   else
     nohup "$PY" -u icd_demo_server.py >> "$LOG" 2>&1 < /dev/null 9>&- &
   fi
-  i=0
-  while [ $i -lt 20 ]; do
+  # Loading a local verifier can take longer than the old five-second startup check.
+  startup_pid=$!
+  while kill -0 "$startup_pid" 2>/dev/null; do
     if is_running; then
       echo "켰습니다 (pid $(cat "$ICD_DEMO_PIDFILE")). 끄려면: sh server/demo.sh stop"
       show_link
       return 0
     fi
-    i=$((i + 1))
     sleep 0.25
   done
   echo "켜지 못했습니다. 마지막 로그:"

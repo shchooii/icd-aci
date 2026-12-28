@@ -27,7 +27,7 @@ if [ -n "$hits" ]; then
 fi
 
 # 2) 올라가면 안 되는 파일
-for name in server/.access_token server/demo.env; do
+for name in server/.access_token server/demo.env server/verifier.env; do
   if printf '%s\n' "$files" | grep -q -x "$name"; then
     echo "[문제] $name 이 올라갈 파일에 들어 있습니다."
     bad=1

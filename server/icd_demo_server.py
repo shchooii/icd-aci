@@ -5,10 +5,12 @@
 One clinical note in; the stages of the pipeline run on locally served models and
 the result comes back in the form the review page reads (note, extracted concepts
 with located quotations, ranked candidates, suggested codes).
-Standard library only (Python 3.8+), so it runs without installing anything.
+ERG and G use the standard library. ERGV also needs local 4B weights, the
+ACI LoRA adapter, torch, transformers and peft.
 
 Pipelines (ICD_DEMO_PIPELINE):
-  ERG  Extract -> Retrieve -> Generate, the full chain of the experiments.
+  ERGV Extract -> Retrieve -> Generate -> Verify. Verification is local.
+  ERG  Extract -> Retrieve -> Generate.
        Extract and Generate call the generation model through an OpenAI-compatible
        /v1/chat/completions endpoint with the prompts of the experiments. Retrieve
        asks the re-ranker service (rerank_service.py) to score every code of the
@@ -38,6 +40,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -51,6 +54,11 @@ import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+
+if __package__:
+    from . import verifier
+else:
+    import verifier
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SITE = os.path.dirname(HERE)
@@ -72,11 +80,8 @@ RERANK_API_KEY = env("ICD_DEMO_RERANK_API_KEY", "")
 CANDIDATES = int(env("ICD_DEMO_CANDIDATES", "50"))
 SHOWN_PER_CONCEPT = 5
 HINT_ROWS_RANK = 10
-MAX_ITEMS = int(env("ICD_DEMO_MAX_ITEMS", "40"))
 MAX_NOTE_CHARS = int(env("ICD_DEMO_MAX_NOTE_CHARS", "20000"))
-MAX_TOKENS = int(env("ICD_DEMO_MAX_TOKENS", "16384"))
 TIMEOUT_S = int(env("ICD_DEMO_TIMEOUT_S", "600"))
-FAST_MAX_TOKENS = int(env("ICD_DEMO_FAST_MAX_TOKENS", "4096"))
 FAST_TIMEOUT_S = int(env("ICD_DEMO_FAST_TIMEOUT_S", "180"))
 RERANK_TIMEOUT_S = int(env("ICD_DEMO_RERANK_TIMEOUT_S", "300"))
 QUEUE_MAX = int(env("ICD_DEMO_QUEUE_MAX", "8"))
@@ -87,10 +92,12 @@ IDLE_EXIT_MIN = float(env("ICD_DEMO_IDLE_EXIT_MIN", "0"))
 # Optional shell command that stops the model services; run when the server stops itself for idleness.
 MODEL_STOP_CMD = env("ICD_DEMO_MODEL_STOP_CMD", "")
 
-if PIPELINE not in ("ERG", "G"):
-    sys.exit("ICD_DEMO_PIPELINE must be ERG or G")
-PIPELINE_NAME = {"ERG": "E-R-G", "G": "G"}[PIPELINE]
-STAGES = {"ERG": ["extract", "retrieve", "generate"], "G": ["generate"]}[PIPELINE]
+if PIPELINE not in ("ERGV", "ERG", "G"):
+    sys.exit("ICD_DEMO_PIPELINE must be ERGV, ERG or G")
+PIPELINE_NAME = "-".join(PIPELINE)
+STAGE_NAMES = {"E": "extract", "R": "retrieve", "G": "generate", "V": "verify"}
+STAGES = [STAGE_NAMES[stage] for stage in PIPELINE]
+VERIFIER = None
 
 # Two ways to run a note.
 #   full: the setting of the experiments. The model reasons before it answers
@@ -99,10 +106,10 @@ STAGES = {"ERG": ["extract", "retrieve", "generate"], "G": ["generate"]}[PIPELIN
 #         (the model's recommended non-reasoning sampling). Not evaluated.
 MODES = {
     "full": {"sampling": {"temperature": 0.6, "top_p": 0.95}, "extra": {"top_k": 20, "seed": 42},
-             "max_tokens": MAX_TOKENS, "timeout": TIMEOUT_S},
+             "timeout": TIMEOUT_S},
     "fast": {"sampling": {"temperature": 0.7, "top_p": 0.8},
              "extra": {"top_k": 20, "seed": 42, "chat_template_kwargs": {"enable_thinking": False}},
-             "max_tokens": FAST_MAX_TOKENS, "timeout": FAST_TIMEOUT_S},
+             "timeout": FAST_TIMEOUT_S},
 }
 DEFAULT_MODE = env("ICD_DEMO_DEFAULT_MODE", "full")
 if DEFAULT_MODE not in MODES:
@@ -120,6 +127,8 @@ for _h in ("127.0.0.1", "localhost"):
 MAX_BODY_BYTES = MAX_NOTE_CHARS * 4 + 4096
 STATIC_PAGES = {
     "/": "index_kr.html",
+    "/review.js": "review.js",
+    "/review.css": "review.css",
     "/index_kr.html": "index_kr.html",
     "/index_en.html": "index_en.html",
     "/demo": "demo.html",
@@ -266,7 +275,7 @@ def served_model(max_age=15):
 
 
 def rerank_ready(max_age=15):
-    if PIPELINE != "ERG":
+    if PIPELINE == "G":
         return True
     with _cache_lock:
         if time.time() - _rerank_cache["at"] < max_age:
@@ -305,20 +314,14 @@ def chat(job, model, system, user):
     body = {
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "max_tokens": mode["max_tokens"],
+        "max_tokens": None,
         "stream": False,
     }
     body.update(mode["sampling"])
     body.update(mode["extra"])
-    # An endpoint may refuse the token budget (context too small) or the extra
-    # fields with HTTP 400. Fall back step by step: first let the endpoint use
-    # its own token limit, then send the standard fields only. In the last
-    # case a fast request may be answered with reasoning; the result says so.
-    without_budget = dict(body)
-    without_budget.pop("max_tokens")
-    standard_only = dict((k, v) for k, v in without_budget.items() if k not in mode["extra"])
-    status, raw = 0, b""
-    for attempt in (body, without_budget, standard_only):
+    # Leave the context budget to vLLM, also on an endpoint compatibility retry.
+    standard_only = {k: v for k, v in body.items() if k not in mode["extra"]}
+    for attempt in (body, standard_only):
         status, raw = llm_call("POST", "/chat/completions", attempt, timeout=mode["timeout"], job=job)
         if status != 400 or job.cancelled:
             break
@@ -433,8 +436,6 @@ def run_extract(job, model):
         tags = [t for t in (row.get("context_tags") or []) if t in CONTEXT_TAGS]
         items.append({"id": "q%02d" % (len(items) + 1), "concept": concept.strip(), "query": query.strip(),
                       "evidence": evidence, "tags": tags, "candidates": []})
-        if len(items) >= MAX_ITEMS:
-            break
     return items, reasoned, truncated
 
 
@@ -548,18 +549,17 @@ def tidy_codes(raw_codes):
         code = code.strip().upper()
         if not re.match(r"^[A-Z0-9][A-Z0-9.]{1,10}$", code):
             continue
-        if code not in CATALOG and code.replace(".", "") in UNDOTTED:
-            code = UNDOTTED[code.replace(".", "")]
-        if code in seen:
+        key = verifier.normalize(code)
+        if key in seen:
             continue
-        seen.add(code)
-        codes.append(code)
+        seen.add(key)
+        codes.append(UNDOTTED.get(key, code))
     return codes
 
 
 def run_generate(job, model, items, candidates):
     user = "<TARGET_NOTE>\n" + job.note + "\n</TARGET_NOTE>\nReturn the ICD code set in the declared JSON schema."
-    if PIPELINE == "ERG":
+    if PIPELINE != "G":
         user = "<ADDITIONAL_INFORMATION>\n" + hint_block(items, candidates) + "\n</ADDITIONAL_INFORMATION>\n" + user
     text, reasoned, truncated = chat(job, model, GENERATE_PROMPT, user)
     raw_codes = last_json_with(text, "codes")
@@ -569,9 +569,37 @@ def run_generate(job, model, items, candidates):
     return tidy_codes(raw_codes), reasoned, truncated
 
 
+# ---------------------------------------------------------------- Verify
+
+def run_verify(job, codes):
+    if VERIFIER is None:
+        raise DemoError("VERIFIER_UNAVAILABLE", "The local verifier is unavailable.")
+    scores = {}
+    for code in codes:
+        if job.cancelled:
+            raise DemoError("CANCELLED", "Verification cancelled.")
+        try:
+            score = VERIFIER.score(job.note, code)
+        except verifier.ContextOverflow:
+            raise DemoError("VERIFIER_CONTEXT", "The full note exceeds the verifier context.") from None
+        except Exception as exc:
+            # Do not send raw model errors (possibly containing clinical text) to clients.
+            if isinstance(exc, MemoryError) or type(exc).__name__ == "OutOfMemoryError":
+                raise DemoError("VERIFIER_OOM", "The verifier ran out of memory.") from None
+            raise DemoError("VERIFIER_FAILED", "The local verifier could not score a proposal.") from None
+        if score is not None and not (type(score) in (int, float) and math.isfinite(score) and 0 <= score <= 1):
+            raise DemoError("VERIFIER_INVALID_SCORE", "The verifier returned an invalid score.")
+        scores[code] = score
+        job.info = {"generated": len(codes), "processed": len(scores)}
+    return scores
+
+
 # ---------------------------------------------------------------- result in the form the review page reads
 
-def build_example(note, items, candidates, codes):
+def build_example(note, items, candidates, codes, scores=None):
+    # A missing score retains the proposal. Only scored codes below 0.20 move
+    # to the separate exclusion list. Both lists preserve their original links.
+    items = [dict(item, candidates=[], has_proposal=False) for item in items]
     by_id = dict((item["id"], item) for item in items)
     link, title = {}, {}
     for c in candidates:
@@ -581,21 +609,43 @@ def build_example(note, items, candidates, codes):
         concept_id = items[c["concept"]]["id"]
         link[c["code"]] = concept_id
         by_id[concept_id]["candidates"].append({"code": c["code"], "rank": c["rank"], "title": c["title"]})
-    final = set(codes)
-    for item in items:
-        item["candidates"] = [c for n, c in enumerate(item["candidates"]) if n < SHOWN_PER_CONCEPT or c["code"] in final]
-    cards = []
+    cards, excluded = [], []
     for code in codes:
         concept_id = link.get(code)
-        cards.append({
+        score = scores[code] if scores is not None else None
+        drop = score is not None and score < verifier.THRESHOLD
+        if concept_id and not drop:
+            by_id[concept_id]["has_proposal"] = True
+        official = title.get(code) or CATALOG.get(code)
+        if not official and scores is not None and VERIFIER is not None:
+            target = VERIFIER.titles.get(verifier.normalize(code))
+            if target:
+                official = target[1]
+        destination = excluded if drop else cards
+        destination.append({
             "code": code,
-            "title": title.get(code) or CATALOG.get(code) or "Not in the 132-code label list",
+            "title": official or "Not in the 132-code label list",
+            "verifier_score": score,
             "item_ids": [concept_id] if concept_id else [],
             "evidence": [dict(ev) for ev in by_id[concept_id]["evidence"]] if concept_id else [],
             "in_label_list": code in CATALOG,
         })
+    final = {c["code"] for c in cards}
+    for item in items:
+        item["candidates"] = [c for n, c in enumerate(item["candidates"])
+                              if n < SHOWN_PER_CONCEPT or c["code"] in final]
     return {
         "id": "live",
+        "pipeline": PIPELINE_NAME,
+        "excluded_codes": excluded,
+        "verification": {
+            "status": "applied" if scores is not None else "not_run",
+            "threshold": verifier.THRESHOLD if scores is not None else None,
+            "generated": len(codes),
+            "retained": len(cards),
+            "excluded": len(excluded),
+            "unscored": sum(v is None for v in scores.values()) if scores is not None else 0,
+        },
         "title": "",
         "note": note,
         "items": items,
@@ -610,6 +660,28 @@ def build_example(note, items, candidates, codes):
     }
 
 
+def example_by_digest(digest):
+    """Look up only the published static cases. Clients send neither notes nor code lists."""
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+    with open(os.path.join(SITE, "index_kr.html"), encoding="utf-8") as f:
+        match = re.search(r"window\.ICD_EXAMPLES\s*=\s*(\[.*?\]);\s*</script>", f.read(), re.S)
+    if not match:
+        return None
+    for ex in json.loads(match.group(1)):
+        if hashlib.sha256(ex["note"].encode("utf-8")).hexdigest() == digest:
+            return ex
+    return None
+
+
+def score_example(job):
+    """Use the original E-R-G cards verbatim and return just the V scores."""
+    job.stage = "verify"
+    codes = job.example_codes
+    job.info = {"generated": len(codes), "processed": 0}
+    return {"scores": run_verify(job, codes), "threshold": verifier.THRESHOLD}
+
+
 def run_pipeline(job):
     started = time.time()
     model = served_model(max_age=0)
@@ -622,7 +694,7 @@ def run_pipeline(job):
         job.stage = name
         return time.time()
 
-    if PIPELINE == "ERG":
+    if PIPELINE != "G":
         tick = stage("extract")
         items, reasoned, truncated = run_extract(job, model)
         reasoned_any, truncated_any = reasoned_any or reasoned, truncated_any or truncated
@@ -636,8 +708,14 @@ def run_pipeline(job):
     codes, reasoned, truncated = run_generate(job, model, items, candidates)
     reasoned_any, truncated_any = reasoned_any or reasoned, truncated_any or truncated
     seconds["generate"] = round(time.time() - tick, 1)
+    scores = None
+    if "V" in PIPELINE:
+        tick = stage("verify")
+        job.info = {"generated": len(codes), "processed": 0}
+        scores = run_verify(job, codes)
+        seconds["verify"] = round(time.time() - tick, 1)
     return {
-        "example": build_example(job.note, items, candidates, codes),
+        "example": build_example(job.note, items, candidates, codes, scores),
         "model": model,
         "pipeline": PIPELINE_NAME,
         "mode": job.mode,
@@ -655,6 +733,7 @@ class Job(object):
     def __init__(self, note, mode):
         self.id = uuid.uuid4().hex
         self.note = note
+        self.example_codes = None
         self.mode = mode
         self.status = "queued"
         self.stage = None
@@ -686,7 +765,7 @@ def worker():
             job.started = time.time()
         result, error = None, None
         try:
-            result = run_pipeline(job)
+            result = score_example(job) if job.example_codes is not None else run_pipeline(job)
         except DemoError as exc:
             error = {"code": exc.code, "message": exc.message, "stage": job.stage}
         except Exception as exc:  # never let the note or the answer reach a log line
@@ -834,8 +913,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         sweep_jobs()
-        if urlsplit(self.path).path == "/api/predict":
-            self.post_predict()
+        path = urlsplit(self.path).path
+        if path in ("/api/predict", "/api/verify-example"):
+            self.post_predict(path)
         else:
             self.close_connection = True
             self.fail(404, "NOT_FOUND", "No such route.", "other")
@@ -871,12 +951,14 @@ class Handler(BaseHTTPRequestHandler):
             payload.update({
                 "llm_ready": model is not None,
                 "rerank_ready": reranker,
-                "ready": model is not None and reranker,
+                "verifier_enabled": "V" in PIPELINE,
+                "verifier_ready": VERIFIER is not None,
+                "ready": model is not None and reranker and ("V" not in PIPELINE or VERIFIER is not None),
                 "model": model,
                 "pipeline": PIPELINE_NAME,
                 "stages": STAGES,
                 "label_space": len(CATALOG),
-                "candidates": CANDIDATES if PIPELINE == "ERG" else 0,
+                "candidates": CANDIDATES if PIPELINE != "G" else 0,
                 "max_note_chars": MAX_NOTE_CHARS,
                 "default_mode": DEFAULT_MODE,
                 "queue": {"waiting": waiting, "running": running},
@@ -887,8 +969,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload["idle_exit_in_s"] = 0 if waiting or running else max(0, int(left))
         self.reply(200, payload, route)
 
-    def post_predict(self):
-        route = "/api/predict"
+    def post_predict(self, route):
+        example_only = route == "/api/verify-example"
         keep_alive = not self.close_connection
         self.close_connection = True  # any early return below may leave the body unread
         if not self.api_guard(route):
@@ -910,6 +992,18 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(400, "BAD_REQUEST", "The body must be JSON like {\"note\": \"...\"}.", route)
             return
         self.close_connection = not keep_alive
+        if example_only:
+            if "V" not in PIPELINE or VERIFIER is None:
+                self.fail(503, "VERIFIER_UNAVAILABLE", "The verifier is not enabled.", route)
+                return
+            try:
+                example = example_by_digest(request.get("note_sha256"))
+            except (OSError, ValueError, KeyError, TypeError):
+                example = None
+            if not example:
+                self.fail(404, "EXAMPLE_NOT_FOUND", "Unknown published example.", route)
+                return
+            note, mode = example["note"], "full"
         if not isinstance(note, str) or not note.strip():
             self.fail(400, "NOTE_EMPTY", "The note is empty.", route)
             return
@@ -927,13 +1021,15 @@ class Handler(BaseHTTPRequestHandler):
                 job = None
             else:
                 job = Job(note, mode)
+                if example_only:
+                    job.example_codes = [c["code"] for c in example["codes"]]
                 JOBS[job.id] = job
                 LAST_ACTIVITY[0] = time.time()
         if job is None:
             self.fail(429, "QUEUE_FULL", "Too many notes are waiting. Try again shortly.", route)
             return
         WAITING.put(job)
-        self.reply(202, {"job_id": job.id, "stages": STAGES}, route)
+        self.reply(202, {"job_id": job.id, "stages": ["verify"] if example_only else STAGES}, route)
 
     def get_job(self, job_id):
         route = "/api/jobs/<id>"
@@ -973,7 +1069,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self.fail(404, "NOT_FOUND", "No such page.", "page")
             return
-        self.reply(200, body, "page", content_type="text/html; charset=utf-8")
+        mime = {"review.css": "text/css", "review.js": "text/javascript"}.get(name, "text/html")
+        self.reply(200, body, "page", content_type=mime + "; charset=utf-8")
 
 
 class Server(ThreadingHTTPServer):
@@ -982,13 +1079,19 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    global TOKEN
+    global TOKEN, VERIFIER
     require_internal(LLM_URL, "ICD_DEMO_LLM_URL")
-    if PIPELINE == "ERG":
+    if PIPELINE != "G":
         require_internal(RERANK_URL, "ICD_DEMO_RERANK_URL")
     TOKEN = load_token()
     if not TOKEN and not is_loopback(HOST):
         sys.exit("Refusing to listen on %s without an access token." % HOST)
+    if "V" in PIPELINE:
+        try:
+            VERIFIER = verifier.AciVerifier(CATALOG)
+        except Exception as exc:
+            sys.exit("VERIFIER_UNAVAILABLE (%s). Check the local 4B model, ACI LoRA adapter, "
+                     "device, Python dependencies and title file." % type(exc).__name__)
     httpd = Server((HOST, PORT), Handler)
     if PIDFILE:
         with open(PIDFILE, "w", encoding="utf-8") as handle:
@@ -1007,7 +1110,7 @@ def main():
     log("pipeline", PIPELINE_NAME, "label list", len(CATALOG), "codes", "token", "on" if TOKEN else "off",
         "default mode", DEFAULT_MODE)
     log("generation endpoint", LLM_URL, "model", LLM_MODEL or "(first served model)")
-    if PIPELINE == "ERG":
+    if PIPELINE != "G":
         log("re-ranker endpoint", RERANK_URL, "candidates kept", CANDIDATES)
     log("allowed origins", " ".join(sorted(ORIGINS)))
     log("idle stop", ("after %g min without a note" % IDLE_EXIT_MIN) if IDLE_EXIT_MIN > 0 else "off")
