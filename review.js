@@ -112,8 +112,7 @@
     $('note-title').textContent = ex.title || tr('노트', 'Note');
     $('note-source').textContent = ex.source?.label || '';
     $('mock-banner').hidden = ex.output_kind !== 'mock';
-    $('mock-banner').textContent = tr('가상 기록과 예시 점수로 검토 기능을 연습하는 화면입니다. 실제 모델 실행 결과가 아닙니다.',
-      'Fictional note and illustrative scores for practice. No model was run.');
+    $('mock-banner').textContent = tr('화면 검토용 모의 예시입니다.', 'Simulated example for interface review.');
     const foot = $('foot');
     foot.replaceChildren();
     if (ex.source?.citation) {
@@ -513,6 +512,29 @@
     const controls = $('example-verification');
     const detail = $('example-detail');
     const results = new Map();
+    // Saved scores for the three original public examples only.
+    const publishedScores = {
+      "ae4dcec541ee6e8ae7244d980f03356be3e98dc13a711c3813dd81c7005f9be9": {
+        "M25.522": 0.851952850818634,
+        "G40.909": 0.7981867790222168,
+        "F32.A": 0.9241418242454529,
+        "K27.9": 0.9626730680465698,
+        "J30.9": 0.009708477184176445
+      },
+      "0099acc617bb7c733f42b43f71bfd1215d5043266c5478ffedf26b2b5818dc2e": {
+        "F32.A": 0.9399133324623108,
+        "E11.9": 0.9669140577316284,
+        "I10": 0.9525741338729858,
+        "R01.1": 0.24508501589298248,
+        "R60.0": 0.562176525592804
+      },
+      "1a35d881a9f83d9218f10af8c9fe505af32ac4f4876d226cc61b28bbb6d1a288": {
+        "M81.0": 0.562176525592804,
+        "G35": 0.9626730680465698,
+        "M17.11": 0.6791787147521973,
+        "G47.00": 0.8807970285415649
+      }
+    };
     const jobs = new Map();
     let selected, after = true;
 
@@ -595,13 +617,8 @@
           controls.append(b);
         }
         const v = results.get(selected).verification;
-        if (v.status === 'simulated') {
-          detail.textContent = tr('검증 제외 탭에서 코드를 복원하거나 복원을 취소해 보세요.',
-            'Open Excluded by verifier to restore a code or undo a restoration.');
-          return;
-        }
-        detail.textContent = tr('기존 제안 ' + v.generated + '개 중 ' + v.excluded + '개 제외 · 검증 전후의 검토 내역은 따로 저장됩니다.',
-          v.excluded + ' of ' + v.generated + ' original suggestions excluded · Review choices are separate for each view.');
+        detail.textContent = tr('저장된 검증 결과 · 기존 제안 ' + v.generated + '개 중 ' + v.excluded + '개 제외 · 검증 전후의 검토 내역은 따로 저장됩니다.',
+          'Saved results · ' + v.excluded + ' of ' + v.generated + ' original suggestions excluded · Review choices are separate for each view.');
       } else if (selected.source?.note_sha256 && !selected.verification) {
         const b = btn('btn', tr('기존 제안 검증', 'Verify suggestions'), () => verify(selected));
         b.disabled = jobs.has(selected);
@@ -615,61 +632,13 @@
       const result = results.get(selected);
       show(result ? (after ? result : {...selected, beforeVerification: true}) : selected);
     }
-    // A self-contained, fictional walkthrough. Scores illustrate the controls
-    // and never come from a patient record, an experiment, or an API call.
-    function walkthrough() {
-      const note = [
-        'REASON FOR VISIT',
-        'Right knee pain after a long walk. No injury was reported.',
-        '',
-        'ASSESSMENT',
-        'The knee symptoms are improving. The patient also reports seasonal nasal congestion.',
-        'Allergic rhinitis was reviewed today.',
-        '',
-        'PLAN',
-        'Reassess knee pain at the next visit. Continue the current allergy care plan.'
-      ].join('\n');
-      const concept = (id, name, query, quote, options) => {
-        const start = note.indexOf(quote);
-        return {id, concept: name, query, tags: [],
-          evidence: [{quote, linked: true, start, end: start + quote.length}],
-          candidates: options.map(([code, title, rank]) => ({code, title, rank}))};
-      };
-      const items = [
-        concept('Q1', 'Right knee pain', 'pain in right knee', 'Right knee pain', [
-          ['M25.561', 'Pain in right knee', 1], ['M25.562', 'Pain in left knee', 3],
-          ['M25.569', 'Pain in unspecified knee', 4]]),
-        concept('Q2', 'Allergic rhinitis', 'allergic rhinitis', 'Allergic rhinitis was reviewed today.', [
-          ['J30.9', 'Allergic rhinitis, unspecified', 2], ['J30.2', 'Other seasonal allergic rhinitis', 5]])
-      ];
-      const original = {id: 'guided-review-v1', title: tr('검토 연습용 가상 기록', 'Fictional visit for review'),
-        note, items, candidate_count: 5, output_kind: 'mock', pipeline: 'E-R-G',
-        codes: items.map(it => ({...it.candidates[0], item_ids: [it.id], evidence: it.evidence}))};
-      const demo = verifiedExample(original, {threshold: 0.2, scores: {'M25.561': 0.88, 'J30.9': 0.01}});
-      demo.verification.status = 'simulated';
-      results.set(original, demo);
-      return original;
-    }
-    // Keep the published examples, their indices and the local verification
-    // flow intact. The walkthrough also works without a connected server.
-    if (!window.ICD_EXAMPLE_SCORES) {
-      const guide = walkthrough();
-      const b = btn('ex-btn', tr('검토 연습', 'Walkthrough'), () => {
-        selected = guide;
-        after = true;
-        for (const other of $('example-buttons').children) other.setAttribute('aria-pressed', String(b === other));
-        display();
-        $('note-body').scrollTop = 0;
-      });
-      b.dataset.walkthrough = 'true';
-      $('example-buttons').append(b);
-    }
     examples.forEach((data, i) => {
-      const cached = window.ICD_EXAMPLE_SCORES?.[data.source?.note_sha256];
+      const digest = data.source?.note_sha256;
+      const scores = publishedScores[digest];
+      const cached = window.ICD_EXAMPLE_SCORES?.[digest] ?? (scores && {threshold: 0.2, scores});
       if (cached) results.set(data, verifiedExample(data, cached));
       const b = btn('ex-btn', tr('예시 ', 'Example ') + (i+1), () => {
         selected = data;
-        after = true;
         for (const other of $('example-buttons').children) other.setAttribute('aria-pressed', String(b === other));
         display();
         $('note-body').scrollTop = 0;
