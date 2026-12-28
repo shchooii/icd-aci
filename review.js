@@ -388,7 +388,7 @@
     node.replaceChildren();
     const n = ex.items.filter(missing).length;
     const quick = el('div', 'quick');
-    if (n) quick.append(btn('review-link', tr('제안 없는 개념 ' + n + '개', 'Without suggestions · ' + n), () => go('items')));
+    if (n) quick.append(btn('review-link', tr('제안 코드가 없는 개념 ' + n + '개', 'Concepts without suggested codes · ' + n), () => go('items')));
     if (ex.excluded_codes.length) {
       quick.append(btn('review-link warn', tr('검증 제외 ' + ex.excluded_codes.length + '개', 'Excluded · ' + ex.excluded_codes.length), () => go('excluded')));
     }
@@ -425,7 +425,7 @@
       paint();
       $('missing-only').focus({preventScroll: true});
     });
-    filter.append(check, tr('처음에 제안이 없던 개념만', 'Without an initial suggestion'), chip(n));
+    filter.append(check, tr('제안 코드가 없는 개념만 보기', 'Show only concepts without suggested codes'), chip(n));
     list.append(filter);
     if (missingOnly && !n) list.append(el('p', 'meta', tr('모든 개념에 제안이 있습니다.', 'All concepts have suggestions.')));
     for (const it of ex.items) {
