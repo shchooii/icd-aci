@@ -87,6 +87,23 @@
       try { localStorage.removeItem('icd-review:live'); } catch (_) {}
     }
   }
+  // Collapse punctuation variants only at the same source location. A second
+  // occurrence elsewhere in the note must remain independently navigable.
+  function visibleEvidence(quotes = []) {
+    const seen = new Map();
+    for (const ev of quotes || []) {
+      const text = ev.quote.trim().replace(/\s+/gu, ' ').replace(/[.,;:!?。！？]+$/u, '');
+      const positions = ev.spans?.length ? ev.spans : [ev];
+      if (!text || !ev.linked || positions.some(p => !Number.isInteger(p.start))) {
+        seen.set(ev, ev);
+        continue;
+      }
+      const key = JSON.stringify([text, positions.map(p => p.start).sort((a,b) => a-b)]);
+      const previous = seen.get(key);
+      if (!previous || previous.quote.length < ev.quote.length) seen.set(key, ev);
+    }
+    return Array.from(seen.values());
+  }
   function show(source, pipeline) {
     blank();
     ex = {...source, excluded_codes: source.excluded_codes || [],
@@ -95,7 +112,8 @@
     $('note-title').textContent = ex.title || tr('노트', 'Note');
     $('note-source').textContent = ex.source?.label || '';
     $('mock-banner').hidden = ex.output_kind !== 'mock';
-    $('mock-banner').textContent = tr('화면 검토용 모의 예시입니다.', 'Simulated example for interface review.');
+    $('mock-banner').textContent = tr('가상 기록과 예시 점수로 검토 기능을 연습하는 화면입니다. 실제 모델 실행 결과가 아닙니다.',
+      'Fictional note and illustrative scores for practice. No model was run.');
     const foot = $('foot');
     foot.replaceChildren();
     if (ex.source?.citation) {
@@ -117,7 +135,7 @@
 
   function renderStages() {
     const v = ex.verification, generated = [...ex.codes, ...ex.excluded_codes];
-    const quotes = ex.items.flatMap(it => it.evidence || []);
+    const quotes = ex.items.flatMap(it => visibleEvidence(it.evidence));
     const linked = quotes.filter(ev => ev.linked).length;
     const n = generated.filter(c => c.item_ids?.length).length;
     const distinct = new Set(ex.items.flatMap(it => (it.candidates || []).map(c => c.code))).size;
@@ -249,7 +267,7 @@
       return;
     }
     const list = el('div', 'quotes');
-    for (const ev of quotes) {
+    for (const ev of visibleEvidence(quotes)) {
       const line = ev.linked ? btn('quote', '', () => activate(card.dataset.card, true, ev.start)) : el('div', 'quote unlinked');
       line.append(el('span', 'quote-text', '“' + ev.quote + '”'),
         chip(ev.linked ? tr('원문 연결', 'Located') : tr('미연결', 'Not located'), ev.linked ? '' : 'warn'));
@@ -577,6 +595,11 @@
           controls.append(b);
         }
         const v = results.get(selected).verification;
+        if (v.status === 'simulated') {
+          detail.textContent = tr('검증 제외 탭에서 코드를 복원하거나 복원을 취소해 보세요.',
+            'Open Excluded by verifier to restore a code or undo a restoration.');
+          return;
+        }
         detail.textContent = tr('기존 제안 ' + v.generated + '개 중 ' + v.excluded + '개 제외 · 검증 전후의 검토 내역은 따로 저장됩니다.',
           v.excluded + ' of ' + v.generated + ' original suggestions excluded · Review choices are separate for each view.');
       } else if (selected.source?.note_sha256 && !selected.verification) {
@@ -592,11 +615,61 @@
       const result = results.get(selected);
       show(result ? (after ? result : {...selected, beforeVerification: true}) : selected);
     }
+    // A self-contained, fictional walkthrough. Scores illustrate the controls
+    // and never come from a patient record, an experiment, or an API call.
+    function walkthrough() {
+      const note = [
+        'REASON FOR VISIT',
+        'Right knee pain after a long walk. No injury was reported.',
+        '',
+        'ASSESSMENT',
+        'The knee symptoms are improving. The patient also reports seasonal nasal congestion.',
+        'Allergic rhinitis was reviewed today.',
+        '',
+        'PLAN',
+        'Reassess knee pain at the next visit. Continue the current allergy care plan.'
+      ].join('\n');
+      const concept = (id, name, query, quote, options) => {
+        const start = note.indexOf(quote);
+        return {id, concept: name, query, tags: [],
+          evidence: [{quote, linked: true, start, end: start + quote.length}],
+          candidates: options.map(([code, title, rank]) => ({code, title, rank}))};
+      };
+      const items = [
+        concept('Q1', 'Right knee pain', 'pain in right knee', 'Right knee pain', [
+          ['M25.561', 'Pain in right knee', 1], ['M25.562', 'Pain in left knee', 3],
+          ['M25.569', 'Pain in unspecified knee', 4]]),
+        concept('Q2', 'Allergic rhinitis', 'allergic rhinitis', 'Allergic rhinitis was reviewed today.', [
+          ['J30.9', 'Allergic rhinitis, unspecified', 2], ['J30.2', 'Other seasonal allergic rhinitis', 5]])
+      ];
+      const original = {id: 'guided-review-v1', title: tr('검토 연습용 가상 기록', 'Fictional visit for review'),
+        note, items, candidate_count: 5, output_kind: 'mock', pipeline: 'E-R-G',
+        codes: items.map(it => ({...it.candidates[0], item_ids: [it.id], evidence: it.evidence}))};
+      const demo = verifiedExample(original, {threshold: 0.2, scores: {'M25.561': 0.88, 'J30.9': 0.01}});
+      demo.verification.status = 'simulated';
+      results.set(original, demo);
+      return original;
+    }
+    // Keep the published examples, their indices and the local verification
+    // flow intact. The walkthrough also works without a connected server.
+    if (!window.ICD_EXAMPLE_SCORES) {
+      const guide = walkthrough();
+      const b = btn('ex-btn', tr('검토 연습', 'Walkthrough'), () => {
+        selected = guide;
+        after = true;
+        for (const other of $('example-buttons').children) other.setAttribute('aria-pressed', String(b === other));
+        display();
+        $('note-body').scrollTop = 0;
+      });
+      b.dataset.walkthrough = 'true';
+      $('example-buttons').append(b);
+    }
     examples.forEach((data, i) => {
       const cached = window.ICD_EXAMPLE_SCORES?.[data.source?.note_sha256];
       if (cached) results.set(data, verifiedExample(data, cached));
       const b = btn('ex-btn', tr('예시 ', 'Example ') + (i+1), () => {
         selected = data;
+        after = true;
         for (const other of $('example-buttons').children) other.setAttribute('aria-pressed', String(b === other));
         display();
         $('note-body').scrollTop = 0;
